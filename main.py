@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Solana 1H bar paper trader: washout dip rider plus participation sleeve.
 
-Protocol shape (hello / batch / orders JSON lines on stdin/stdout) is an
-adapter assumption to be confirmed against the official kit; see README.
-The strategy core below only maps a sequence of bars to target weights,
-so the adapter at the bottom can be swapped without touching the logic.
-Long only, no leverage, no randomness, no clock, no file or network use.
+Speaks the bars-replay JSON-lines protocol: a hello line, then one batch
+of hourly bars at a time, answered with one reply line of orders per
+batch. The strategy core below only maps a sequence of bars to target
+weights; the adapter at the bottom converts target weights into wire
+orders against the account state reported in each batch. Long only, no
+leverage, no randomness, no clock, no file or network use.
 """
 
 import json
@@ -21,24 +22,37 @@ WASH_CONFIRM = -0.005      # last bar must not still be falling hard
 WASH_HOLD = 12             # hours to hold a dip position at most
 WASH_TAKE_PROFIT = 0.045
 WASH_STOP = -0.055
-WASH_SIZE = 0.32           # target weight per dip position
+WASH_SIZE = 0.20           # base target weight per dip position; breadth
+                           # and dip-depth scaling may raise it, but the
+                           # per-symbol cap below always clips the sum
 WASH_MAX_OPEN = 2
 WASH_COOLDOWN = 8
 TREND_GUARD = -0.15        # skip dips inside a collapsing 24h trend
 
-SLEEVE_WEIGHT = 0.25       # participation sleeve share of equity
-SLEEVE_NAMES = 4           # concentrated basket size
+SLEEVE_WEIGHT = 0.15       # participation sleeve share of equity; kept
+                           # modest so a gently falling market (where no
+                           # washout dip ever triggers) cannot drag the
+                           # whole window down through the sleeve alone
+SLEEVE_NAMES = 3           # concentrated basket size
 SLEEVE_START = 12          # first bar index at which the sleeve may enter
 SLEEVE_DEADLINE = 24       # enter by here even if breadth is weak (half size)
-SLEEVE_STOP = -0.06        # basket stop versus entry
-SLEEVE_TRAIL = 0.07        # trailing exit from basket peak
+SLEEVE_STOP = -0.04        # basket stop versus entry
+SLEEVE_TRAIL = 0.05        # trailing exit from basket peak
+SLEEVE_PRUNE_EVERY = 6     # hours between relative-strength reviews:
+                           # a sleeve name whose momentum score has
+                           # turned non-positive, or that has fallen out
+                           # of the top SLEEVE_NAMES, is sold and not
+                           # replaced, so exposure shrinks on its own
+                           # when the market weakens
 
-CAP_PER_SYMBOL = 0.45
+CAP_PER_SYMBOL = 0.24      # harness cap is 25% (max_weight_bps 2500);
+                           # target 24% to leave room for price drift
+                           # between decision and next-bar fill
 CAP_TOTAL = 0.95
 ORDER_BUDGET = 20          # hard cap on orders per 72-bar cycle
 MIN_ORDER_FRAC = 0.015     # ignore target changes below 1.5% of equity
 PROBE_BAR = 54             # trade-count floor check point in each cycle
-PROBE_SIZE = 0.04
+PROBE_SIZE = 0.02
 CYCLE_BARS = 72
 
 
@@ -55,6 +69,10 @@ class Strategy:
         self.cooldown_until = {s: -10 ** 9 for s in self.symbols}
         self.sleeve_state = "waiting"  # waiting / in / stopped
         self.sleeve_peak = None
+        # After a rejected sleeve buy the adapter rolls the entry back;
+        # block re-entry for a few bars so a persistent rejection cause
+        # cannot turn into a buy-reject-buy loop every bar.
+        self.sleeve_blocked_until = -10 ** 9
         self.orders_this_cycle = 0
         self.probed_cycle = -1
 
@@ -88,8 +106,16 @@ class Strategy:
         reserve = len(self.positions) + 2 * new_positions
         return self.orders_this_cycle + reserve <= ORDER_BUDGET
 
-    def step(self, closes, current_weights):
-        """Advance one bar. closes: {symbol: close}. Returns target weights."""
+    def step(self, closes, current_weights, account_values=None):
+        """Advance one bar. closes: {symbol: close}. Returns target weights.
+
+        account_values, when given, maps symbol -> (current value, cost)
+        of the actually filled account position, in quote currency. The
+        sleeve exit test uses it so an unfilled or rejected entry can
+        never trigger an exit, and the stop is measured against the
+        real fill cost rather than the decision-bar close. When it is
+        None (offline evaluation), the entry-close ratio is used.
+        """
         self.bar_index += 1
         t = self.bar_index
         cycle_t = t % CYCLE_BARS
@@ -108,7 +134,7 @@ class Strategy:
         target = {s: max(0.0, current_weights.get(s, 0.0)) for s in self.symbols}
 
         self._exit_dips(closes, target, t)
-        self._run_sleeve(closes, target, t, cycle_t)
+        self._run_sleeve(closes, target, t, cycle_t, account_values)
         self._enter_dips(closes, target, t, cycle_t)
         self._probe(closes, target, t, cycle_t)
 
@@ -119,6 +145,11 @@ class Strategy:
             for sym in self.symbols:
                 target[sym] *= CAP_TOTAL / total
         return target
+
+    def _remaining_size(self, sym):
+        """Sum of recorded sizes of positions still open on a symbol."""
+        return sum(pos["size"] for (s, _), pos in self.positions.items()
+                   if s == sym)
 
     def _exit_dips(self, closes, target, t):
         for key in list(self.positions.keys()):
@@ -131,13 +162,15 @@ class Strategy:
                 r = px / pos["entry_px"] - 1.0
                 if (t - pos["entry_t"] >= WASH_HOLD or r >= WASH_TAKE_PROFIT
                         or r <= WASH_STOP):
-                    target[sym] = max(0.0, target.get(sym, 0.0) - pos["size"])
                     del self.positions[key]
+                    # Target exactly what the surviving sleeves hold, so
+                    # price drift does not leave a dust residual behind.
+                    target[sym] = self._remaining_size(sym)
                     self.cooldown_until[sym] = t + WASH_COOLDOWN
             elif kind == "probe":
                 if t - pos["entry_t"] >= 6:
-                    target[sym] = max(0.0, target.get(sym, 0.0) - pos["size"])
                     del self.positions[key]
+                    target[sym] = self._remaining_size(sym)
 
     def _sleeve_score(self, sym):
         hist = self.history[sym]
@@ -148,14 +181,73 @@ class Strategy:
             return since_start
         return 0.5 * since_start + 0.5 * r12
 
-    def _run_sleeve(self, closes, target, t, cycle_t):
+    def _prune_sleeve(self, closes, target, t, cycle_t):
+        """Periodic relative-strength review of the sleeve basket.
+
+        Every SLEEVE_PRUNE_EVERY bars after entry, sell any sleeve name
+        whose momentum score is no longer positive or that has fallen
+        out of the top SLEEVE_NAMES, without buying a replacement. In a
+        weakening market the basket therefore shrinks name by name
+        instead of riding the full sleeve to the basket stop; in a
+        strengthening market every name keeps a positive score and the
+        basket is untouched. Returns True when a prune happened (the
+        basket stop is then re-based and checked again next review).
+        """
         sleeve_syms = [s for (s, k) in self.positions if k == "sleeve"]
+        if not sleeve_syms or cycle_t > 60:
+            return False
+        entry_t = min(self.positions[(s, "sleeve")]["entry_t"]
+                      for s in sleeve_syms)
+        if t <= entry_t or (t - entry_t) % SLEEVE_PRUNE_EVERY != 0:
+            return False
+        ranked = sorted(self.symbols,
+                        key=lambda s: (-self._sleeve_score(s), s))
+        top = ranked[:SLEEVE_NAMES]
+        keep = [s for s in sleeve_syms
+                if self._sleeve_score(s) > 0 and s in top]
+        drops = [s for s in sleeve_syms if s not in keep]
+        if not drops:
+            return False
+        # Prune sells plus one exit reserve per open position must fit
+        # the per-cycle order budget; otherwise hold and let the basket
+        # stop govern the exit.
+        if (self.orders_this_cycle + len(drops) + len(self.positions)
+                > ORDER_BUDGET):
+            return False
+        for sym in drops:
+            del self.positions[(sym, "sleeve")]
+            target[sym] = self._remaining_size(sym)
+        if any(k == "sleeve" for (_, k) in self.positions):
+            # Re-base the trailing peak on the surviving basket.
+            self.sleeve_peak = 1.0
+        else:
+            self.sleeve_state = "stopped"
+            self.sleeve_peak = None
+        return True
+
+    def _run_sleeve(self, closes, target, t, cycle_t, account_values=None):
+        sleeve_syms = [s for (s, k) in self.positions if k == "sleeve"]
+        if sleeve_syms and self._prune_sleeve(closes, target, t, cycle_t):
+            return
         if sleeve_syms:
             ratios = []
-            for sym in sleeve_syms:
-                px = closes.get(sym)
-                if _valid_price(px):
-                    ratios.append(px / self.positions[(sym, "sleeve")]["entry_px"])
+            if account_values is not None:
+                # Exit only on filled positions: every sleeve name must
+                # show a real account cost (the adapter only reports
+                # names whose cost clears the minimum notional, so a
+                # dust residual does not count as confirmed). Until
+                # then hold and do not update the peak either.
+                for sym in sleeve_syms:
+                    info = account_values.get(sym)
+                    if not info or not info[1] > 0:
+                        return
+                    ratios.append(info[0] / info[1])
+            else:
+                for sym in sleeve_syms:
+                    px = closes.get(sym)
+                    if _valid_price(px):
+                        ratios.append(
+                            px / self.positions[(sym, "sleeve")]["entry_px"])
             if ratios:
                 index = sum(ratios) / len(ratios)
                 if self.sleeve_peak is None or index > self.sleeve_peak:
@@ -163,13 +255,14 @@ class Strategy:
                 if (index - 1.0 <= SLEEVE_STOP
                         or index <= self.sleeve_peak * (1.0 - SLEEVE_TRAIL)):
                     for sym in sleeve_syms:
-                        size = self.positions[(sym, "sleeve")]["size"]
-                        target[sym] = max(0.0, target.get(sym, 0.0) - size)
                         del self.positions[(sym, "sleeve")]
+                        target[sym] = self._remaining_size(sym)
                     self.sleeve_state = "stopped"
                     self.sleeve_peak = None
             return
         if self.sleeve_state not in ("waiting", "stopped"):
+            return
+        if t <= self.sleeve_blocked_until:
             return
         breadth = self._breadth(12)
         gate_ok = breadth >= 0.4
@@ -189,10 +282,20 @@ class Strategy:
         elif breadth >= 0.7:
             weight = min(0.55, weight * 1.25)
         per_name = weight / len(chosen)
+        entered = 0
         for sym in chosen:
-            target[sym] = target.get(sym, 0.0) + per_name
+            # Clip against the per-symbol cap and record the clipped
+            # size, so a later exit sells exactly this sleeve's share.
+            room = CAP_PER_SYMBOL - target.get(sym, 0.0)
+            size = min(per_name, room)
+            if size < 0.02:
+                continue
+            target[sym] = target.get(sym, 0.0) + size
             self.positions[(sym, "sleeve")] = {
-                "entry_t": t, "entry_px": float(closes[sym]), "size": per_name}
+                "entry_t": t, "entry_px": float(closes[sym]), "size": size}
+            entered += 1
+        if not entered:
+            return
         self.sleeve_state = "in"
         self.sleeve_peak = 1.0
 
@@ -235,6 +338,11 @@ class Strategy:
             elif breadth >= 0.6:
                 size *= 1.15
             size *= 1.0 + min(0.3, max(0.0, (-dip - 0.04) * 3.0))
+            # Washout plus any sleeve share on the same name must stay
+            # under the per-symbol cap; record the clipped size.
+            size = min(size, CAP_PER_SYMBOL - target.get(sym, 0.0))
+            if size < 0.04:
+                continue
             target[sym] = target.get(sym, 0.0) + size
             self.positions[(sym, "wash")] = {
                 "entry_t": t, "entry_px": float(closes[sym]), "size": size}
@@ -244,7 +352,7 @@ class Strategy:
         """Small round trips late in the cycle if the trade count is short.
 
         The guardrail needs at least 8 trades; the design target is 12.
-        Probes are 4% of equity each, so even a bad fill costs little.
+        Probes are 2% of equity each, so even a bad fill costs little.
         """
         cycle = t // CYCLE_BARS
         if cycle_t != PROBE_BAR or self.probed_cycle == cycle:
@@ -268,9 +376,13 @@ class Strategy:
                 continue
             if not self._budget_allows(1):
                 break
-            target[sym] = target.get(sym, 0.0) + PROBE_SIZE
+            size = min(PROBE_SIZE,
+                       CAP_PER_SYMBOL - target.get(sym, 0.0))
+            if size < 0.02:
+                continue
+            target[sym] = target.get(sym, 0.0) + size
             self.positions[(sym, "probe")] = {
-                "entry_t": t, "entry_px": float(closes[sym]), "size": PROBE_SIZE}
+                "entry_t": t, "entry_px": float(closes[sym]), "size": size}
             added += 1
 
 
@@ -280,209 +392,424 @@ def _valid_price(value):
 
 
 # --- protocol adapter -------------------------------------------------------
-# Assumed wire format (to confirm against the kit): one JSON object per line.
-#   in : {"type": "hello", "symbols": [...], "cash": ..., "positions": ...,
-#         "history": {symbol: [bar, ...]}}        (history optional)
-#   in : {"type": "batch", "bars": [{"symbol": s, "close": p}, ...],
-#         "cash": ..., "equity": ..., "positions": ...}
-#   out: {"type": "orders", "orders": [{"symbol": s, "side": "buy"|"sell",
-#         "notional": usd, "qty": units}, ...]}   (one line per batch/bar)
-# Fills are assumed at the bar close. Cash/positions are taken from the
-# batch when present and otherwise tracked locally (25bp fee assumed for
-# tracking only). Unknown fields are ignored; malformed lines get no orders.
+# Wire format (bars-replay/v1, one JSON object per line):
+#   in : {"type": "hello", "protocol": ..., "seed": "...",
+#         "symbols": [{"symbol": s, "mint": ..., "price_scale": int,
+#                      "qty_scale": int}, ...],
+#         "capital": {"quote": "USDC", "quote_scale": 6,
+#                     "quote_units": "10000000000"},
+#         "bar_interval": "1h", "first_close_ms": ...,
+#         "caps": {"max_open_positions": 10, "max_orders_per_bar": 16,
+#                  "max_weight_bps": 2500, "shorts": false,
+#                  "leverage": false},
+#         "fees": {"fee_bps": 10, "slippage_bps": 5,
+#                  "min_notional_quote_units": "1000000"},
+#         "latency_bars": 1, "warmup_bars": int (optional)}
+#   in : {"type": "batch", "seq": n, "t": ...,
+#         "bars": [{"symbol": s, "t": ..., "o": .., "h": .., "l": ..,
+#                   "c": .., "v": .., "o_depth": [...], "c_depth": [...]}],
+#         "fills": [{"client_id": ..., "symbol": s, "side": ...,
+#                    "status": "filled"|"rejected", ...}],
+#         "account": {"cash_quote_units": "...",
+#                     "positions": [{"symbol": s, "qty": "...",
+#                                    "cost_quote_units": "..."}],
+#                     "equity_quote_units": "..."}}
+#   in : {"type": "done", "seq": n, "reason": ..., "account": {...}}
+#        (no reply)
+#   out: {"type": "reply", "seq": n, "orders": [...]}  (one per batch)
+#        buy:  {"side": "buy", "client_id": ..., "symbol": s,
+#               "notional_quote_units": "...", "max_slippage_bps": int}
+#        sell: {"side": "sell", "client_id": ..., "symbol": s,
+#               "qty": "...", "max_slippage_bps": int}
+#        No extra keys. Prices, quantities, and amounts are decimal
+#        integer strings scaled by 10**price_scale, 10**qty_scale and
+#        10**quote_scale: the scale fields are decimal exponents
+#        (quote_scale 6, qty_scale 6, price_scale per symbol), not the
+#        factors themselves. See _positive_scale.
+# Orders decided on batch k fill at bar k+1 open plus slippage and pool
+# impact; sell proceeds inside one reply do not fund its buys. The first
+# warmup_bars batches (seq < warmup_bars) only build indicator history
+# and get empty replies; strategy bar counting starts at the first
+# tradable batch. Account state in each batch is the source of truth.
 
-ASSUMED_FEE = 0.0025
+# Fill deviation allowed versus the decision bar close. The base
+# slippage is 5bp; on top of it sit pool impact for orders of at most
+# about $2,400 and the next-open gap versus the last close, which in
+# public hourly data for these names is typically a few bp and rarely
+# beyond about 40bp. 250bp therefore avoids rejection on ordinary gaps
+# and impact, while still refusing a fill more than 2.5% away from the
+# close the decision was based on, where a dip-entry thesis is stale.
+MAX_SLIPPAGE_BPS = 250
 DEFAULT_CASH = 10000.0
+DEFAULT_QUOTE_SCALE = 10 ** 6
+DEFAULT_FEE_BPS = 10
 
 
-def _as_float(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool) \
-            and math.isfinite(value):
-        return float(value)
+def _int_or_none(value):
+    """Parse an integer given as int or decimal string; else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) \
+            and value == int(value):
+        return int(value)
     if isinstance(value, str):
-        try:
-            out = float(value)
-        except ValueError:
-            return None
-        return out if math.isfinite(out) else None
+        text = value.strip()
+        if text and (text.isdigit()
+                     or (text[0] == "-" and text[1:].isdigit())):
+            return int(text)
     return None
+
+
+def _positive_scale(value, default):
+    """Scale field to the factor raw integer units are divided by.
+
+    The harness states scales as decimal exponents: quote_scale 6 with
+    quote_units 10000000000 is 10,000 quote currency, so the factor is
+    10**6, not 6. Treating the exponent itself as the factor inflates
+    every computed position weight by orders of magnitude and makes
+    the adapter liquidate fresh positions against the per-symbol cap.
+    A large value (above any plausible exponent) is taken as the
+    factor itself, so both spellings work; only a factor of 18 or
+    less would be misread, and no such scale is in use here.
+    """
+    parsed = _int_or_none(value)
+    if parsed is None or parsed < 0:
+        return default
+    if parsed <= 18:
+        return 10 ** parsed
+    return parsed
 
 
 def _symbol_of(item):
     if isinstance(item, str):
         return item
-    if isinstance(item, dict):
-        for key in ("symbol", "ticker", "asset", "name", "pair"):
-            if isinstance(item.get(key), str):
-                return item[key]
+    if isinstance(item, dict) and isinstance(item.get("symbol"), str):
+        return item["symbol"]
     return None
 
 
-def _close_of(bar):
-    if isinstance(bar, (int, float)):
-        return _as_float(bar)
-    if isinstance(bar, dict):
-        for key in ("close", "c", "price", "last", "close_price"):
-            value = _as_float(bar.get(key))
-            if value is not None:
-                return value
-    if isinstance(bar, (list, tuple)) and len(bar) >= 5:
-        return _as_float(bar[4])
+def _scaled_price(value, scale):
+    """Bar close: integer string in price_scale units to a float price."""
+    parsed = _int_or_none(value)
+    if parsed is not None:
+        return parsed / scale
+    if isinstance(value, float) and math.isfinite(value):
+        return value
     return None
 
 
-def _parse_bars(raw):
-    """Normalize bars in list or dict form to {symbol: close}."""
+def _parse_bars(raw, symbols, price_scales):
+    """Batch bars to {symbol: close}; unknown symbols and bad prices drop."""
     closes = {}
-    if isinstance(raw, dict):
-        for sym, bar in raw.items():
-            close = _close_of(bar)
-            if isinstance(sym, str) and _valid_price(close):
-                closes[sym] = close
-    elif isinstance(raw, list):
-        for bar in raw:
-            sym = _symbol_of(bar)
-            close = _close_of(bar)
-            if sym and _valid_price(close):
-                closes[sym] = close
-    return closes
-
-
-def _parse_history(raw):
-    history = {}
-    if isinstance(raw, dict):
-        for sym, bars in raw.items():
-            if isinstance(sym, str) and isinstance(bars, list):
-                closes = [_close_of(b) for b in bars]
-                history[sym] = [c for c in closes if _valid_price(c)]
-    elif isinstance(raw, list):
-        for bar in raw:
-            sym = _symbol_of(bar)
-            close = _close_of(bar)
-            if sym and _valid_price(close):
-                history.setdefault(sym, []).append(close)
-    return history
-
-
-def _parse_positions(raw):
-    """Return {symbol: quantity} from dict or list position reports."""
-    positions = {}
-    if isinstance(raw, dict):
-        items = list(raw.items())
-    elif isinstance(raw, list):
-        items = [(_symbol_of(p), p) for p in raw]
-    else:
-        return positions
-    for sym, value in items:
-        if not isinstance(sym, str):
+    if not isinstance(raw, list):
+        return closes
+    for bar in raw:
+        if not isinstance(bar, dict):
             continue
-        qty = None
-        if isinstance(value, dict):
-            for key in ("qty", "quantity", "shares", "amount", "units"):
-                qty = _as_float(value.get(key))
-                if qty is not None:
-                    break
-        else:
-            qty = _as_float(value)
-        if qty is not None and math.isfinite(qty):
-            positions[sym] = qty
-    return positions
+        sym = _symbol_of(bar)
+        if sym is None or sym not in symbols:
+            continue
+        close = _scaled_price(bar.get("c"), price_scales.get(sym, 1))
+        if _valid_price(close):
+            closes[sym] = close
+    return closes
 
 
 class Adapter:
     def __init__(self):
         self.symbols = list(DEFAULT_SYMBOLS)
+        self.price_scales = {s: 1 for s in self.symbols}
+        self.qty_scales = {s: 1 for s in self.symbols}
+        self.quote_scale = DEFAULT_QUOTE_SCALE
+        self.min_notional_units = DEFAULT_QUOTE_SCALE  # $1 at scale 1e6
+        self.fee_rate = DEFAULT_FEE_BPS / 10000.0
+        self.max_orders_per_bar = 16
+        self.weight_cap = CAP_PER_SYMBOL
+        self.warmup_bars = 0
         self.strategy = Strategy(self.symbols)
-        self.cash = DEFAULT_CASH
-        self.shares = {s: 0.0 for s in self.symbols}
         self.seen_hello = False
-
-    def _reset_symbols(self, symbols):
-        cleaned = []
-        for item in symbols:
-            sym = _symbol_of(item)
-            if sym and sym not in cleaned:
-                cleaned.append(sym)
-        if cleaned:
-            self.symbols = cleaned
-            self.strategy = Strategy(cleaned)
-            self.shares = {s: 0.0 for s in cleaned}
-
-    def _sync_account(self, msg):
-        cash = _as_float(msg.get("cash"))
-        if cash is None:
-            cash = _as_float(msg.get("balance"))
-        if cash is not None:
-            self.cash = cash
-        if "positions" in msg or "holdings" in msg:
-            reported = _parse_positions(msg.get("positions", msg.get("holdings")))
-            for sym in self.symbols:
-                if sym in reported:
-                    self.shares[sym] = reported[sym]
+        self.batch_count = 0
+        self.last_closes = {}
+        self.pending = {}  # client_id -> order record awaiting its fill
 
     def handle_hello(self, msg):
-        symbols = msg.get("symbols") or msg.get("assets") or msg.get("tickers")
-        if isinstance(symbols, list) and symbols and not self.seen_hello:
-            self._reset_symbols(symbols)
+        if self.batch_count > 0:
+            return None  # a late hello must not reset a running strategy
+        symbols = []
+        price_scales = {}
+        qty_scales = {}
+        raw = msg.get("symbols")
+        if isinstance(raw, list):
+            for item in raw:
+                sym = _symbol_of(item)
+                if sym and sym not in symbols:
+                    symbols.append(sym)
+                    if isinstance(item, dict):
+                        price_scales[sym] = _positive_scale(
+                            item.get("price_scale"), 1)
+                        qty_scales[sym] = _positive_scale(
+                            item.get("qty_scale"), 1)
+                    else:
+                        price_scales[sym] = 1
+                        qty_scales[sym] = 1
+        if symbols:
+            self.symbols = symbols
+            self.price_scales = price_scales
+            self.qty_scales = qty_scales
+            self.strategy = Strategy(symbols)
+        capital = msg.get("capital")
+        if isinstance(capital, dict):
+            self.quote_scale = _positive_scale(
+                capital.get("quote_scale"), DEFAULT_QUOTE_SCALE)
+        fees = msg.get("fees")
+        if isinstance(fees, dict):
+            fee_bps = _int_or_none(fees.get("fee_bps"))
+            if fee_bps is not None and 0 <= fee_bps <= 10000:
+                self.fee_rate = fee_bps / 10000.0
+            min_notional = _int_or_none(
+                fees.get("min_notional_quote_units"))
+            if min_notional is not None and min_notional > 0:
+                self.min_notional_units = min_notional
+        caps = msg.get("caps")
+        if isinstance(caps, dict):
+            max_orders = _int_or_none(caps.get("max_orders_per_bar"))
+            if max_orders is not None and max_orders > 0:
+                self.max_orders_per_bar = max_orders
+            max_weight = _int_or_none(caps.get("max_weight_bps"))
+            if max_weight is not None and max_weight > 0:
+                # Stay one point under whatever cap the harness states.
+                self.weight_cap = min(CAP_PER_SYMBOL,
+                                      max_weight / 10000.0 - 0.01)
+                self.weight_cap = max(0.0, self.weight_cap)
+        warmup = _int_or_none(msg.get("warmup_bars"))
+        if warmup is not None and warmup > 0:
+            self.warmup_bars = warmup
         self.seen_hello = True
-        self._sync_account(msg)
-        for key in ("history", "warmup", "warm_up", "past_bars"):
-            if key in msg:
-                self.strategy.preload(_parse_history(msg[key]))
-                break
         return None
 
-    def handle_batch(self, msg, closes):
-        self._sync_account(msg)
-        # Follow any symbols the harness actually sends bars for.
-        extra = [s for s in closes if s not in self.symbols]
-        if extra and self.strategy.bar_index < 0:
-            self._reset_symbols(self.symbols + extra)
-            self._sync_account(msg)
-        equity = _as_float(msg.get("equity"))
-        if equity is None or equity <= 0:
-            equity = self.cash + sum(
-                self.shares.get(s, 0.0) * closes.get(s, 0.0)
+    def _account(self, msg, closes):
+        """Cash, equity, held qty units and position cost per symbol.
+
+        Cash, equity and cost are in quote currency; qty stays in raw
+        units. Cost is what the filled position actually cost, which
+        the sleeve stop is measured against.
+        """
+        account = msg.get("account")
+        if not isinstance(account, dict):
+            account = {}
+        cash_units = _int_or_none(account.get("cash_quote_units"))
+        cash = (cash_units / self.quote_scale
+                if cash_units is not None else DEFAULT_CASH)
+        qty_units = {s: 0 for s in self.symbols}
+        cost = {s: 0.0 for s in self.symbols}
+        positions = account.get("positions")
+        if isinstance(positions, list):
+            for item in positions:
+                if not isinstance(item, dict):
+                    continue
+                sym = _symbol_of(item)
+                qty = _int_or_none(item.get("qty"))
+                if sym in qty_units and qty is not None and qty > 0:
+                    qty_units[sym] = qty
+                    cost_units = _int_or_none(
+                        item.get("cost_quote_units"))
+                    if cost_units is not None and cost_units > 0:
+                        cost[sym] = cost_units / self.quote_scale
+        equity_units = _int_or_none(account.get("equity_quote_units"))
+        if equity_units is not None and equity_units > 0:
+            equity = equity_units / self.quote_scale
+        else:
+            equity = cash + sum(
+                qty_units[s] / self.qty_scales.get(s, 1)
+                * closes.get(s, self.last_closes.get(s, 0.0))
                 for s in self.symbols)
-        if equity <= 0:
-            equity = DEFAULT_CASH
+            if equity <= 0:
+                equity = DEFAULT_CASH
+        return cash, equity, qty_units, cost
+
+    def _rollback(self, record):
+        """Undo strategy bookkeeping for an order that did not fill."""
+        sym = record["symbol"]
+        strategy = self.strategy
+        if record["side"] == "buy":
+            for kind in record["new_kinds"]:
+                pos = strategy.positions.get((sym, kind))
+                if pos is not None and pos["entry_t"] == record["entry_t"]:
+                    del strategy.positions[(sym, kind)]
+                    # Cool down before any re-entry on this name or
+                    # sleeve: without it, a rejection whose cause
+                    # persists re-buys next bar, is rejected again,
+                    # and loops, burning orders without trading.
+                    strategy.cooldown_until[sym] = max(
+                        strategy.cooldown_until[sym],
+                        strategy.bar_index + 4)
+                    if kind == "sleeve":
+                        strategy.sleeve_blocked_until = max(
+                            strategy.sleeve_blocked_until,
+                            strategy.bar_index + 4)
+                        if not any(k == "sleeve"
+                                   for (_, k) in strategy.positions):
+                            strategy.sleeve_state = "waiting"
+                            strategy.sleeve_peak = None
+        else:
+            for kind, pos in record["removed"].items():
+                if (sym, kind) not in strategy.positions:
+                    strategy.positions[(sym, kind)] = dict(pos)
+                    if kind == "sleeve":
+                        strategy.sleeve_state = "in"
+                        if strategy.sleeve_peak is None:
+                            strategy.sleeve_peak = 1.0
+                    if kind == "wash":
+                        strategy.cooldown_until[sym] = -10 ** 9
+
+    def _process_fills(self, msg):
+        fills = msg.get("fills")
+        if isinstance(fills, list):
+            for fill in fills:
+                if not isinstance(fill, dict):
+                    continue
+                record = self.pending.pop(fill.get("client_id"), None)
+                if record is not None and fill.get("status") == "rejected":
+                    self._rollback(record)
+                    # A rejected order never traded, so it must not eat
+                    # the per-cycle order budget.
+                    if self.strategy.orders_this_cycle > 0:
+                        self.strategy.orders_this_cycle -= 1
+        # Fills for the previous reply arrive in this batch; anything
+        # still pending was never reported and must not roll back later.
+        self.pending = {}
+
+    def handle_batch(self, msg):
+        seq = msg.get("seq")
+        seq_is_int = isinstance(seq, int) and not isinstance(seq, bool)
+        ordinal = self.batch_count
+        self.batch_count += 1
+        reply_seq = seq if seq_is_int or isinstance(seq, str) else ordinal
+        closes = _parse_bars(msg.get("bars"), self.symbols,
+                             self.price_scales)
+        self.last_closes.update(closes)
+        self._process_fills(msg)
+        is_warmup = (seq < self.warmup_bars if seq_is_int
+                     else ordinal < self.warmup_bars)
+        if is_warmup:
+            # History only: orders would be rejected, and strategy bar
+            # counting (sleeve start, probe bar) is anchored at the
+            # first tradable batch, not at the first warmup batch.
+            self.strategy.preload(
+                {sym: [closes[sym]] for sym in closes})
+            return {"type": "reply", "seq": reply_seq, "orders": []}
+        if not closes:
+            # Empty batch or every price invalid: answer, but do not
+            # advance the strategy on a bar that carries no prices.
+            return {"type": "reply", "seq": reply_seq, "orders": []}
+        cash, equity, qty_units, cost = self._account(msg, closes)
         weights = {}
+        account_values = {}
+        min_notional = self.min_notional_units / self.quote_scale
         for sym in self.symbols:
-            px = closes.get(sym)
-            weights[sym] = (self.shares.get(sym, 0.0) * px / equity
-                            if _valid_price(px) else 0.0)
-        target = self.strategy.step(dict(closes), weights)
-        orders = []
-        threshold = max(20.0, MIN_ORDER_FRAC * equity)
+            px = closes.get(sym, self.last_closes.get(sym))
+            qty = qty_units[sym] / self.qty_scales.get(sym, 1)
+            weights[sym] = (qty * px / equity
+                            if _valid_price(px) and equity > 0 else 0.0)
+            # Only a position whose real cost clears the minimum
+            # notional counts as a confirmed fill for the sleeve
+            # stop; a dust residual left by quantity truncation has
+            # near-zero cost and must not confirm or trigger anything.
+            if _valid_price(px) and cost[sym] >= min_notional:
+                account_values[sym] = (qty * px, cost[sym])
+        before = {key: dict(pos)
+                  for key, pos in self.strategy.positions.items()}
+        target = self.strategy.step(dict(closes), weights, account_values)
         for sym in self.symbols:
-            px = closes.get(sym)
+            target[sym] = min(max(target.get(sym, 0.0), 0.0),
+                              self.weight_cap)
+        after = self.strategy.positions
+        sells = []
+        buys = []
+        for sym in self.symbols:
+            px = closes.get(sym, self.last_closes.get(sym))
             if not _valid_price(px):
                 continue
-            current_value = self.shares.get(sym, 0.0) * px
-            delta = target.get(sym, 0.0) * equity - current_value
-            if abs(delta) < threshold:
+            qty = qty_units[sym] / self.qty_scales.get(sym, 1)
+            current_value = qty * px
+            delta = target[sym] * equity - current_value
+            new_kinds = [k for (s, k) in after
+                         if s == sym and (s, k) not in before]
+            removed = {k: before[(sym, k)] for (s, k) in before
+                       if s == sym and (s, k) not in after}
+            record = {"symbol": sym, "new_kinds": new_kinds,
+                      "removed": removed,
+                      "entry_t": self.strategy.bar_index}
+            if delta < 0 and qty_units[sym] > 0:
+                # A holding worth less than the minimum notional is
+                # dust from quantity truncation: it can never be sold
+                # (the harness rejects below-minimum sells), so never
+                # emit an order for it, however often target is zero.
+                if current_value < min_notional:
+                    continue
+                if target[sym] <= 0:
+                    sell_units = qty_units[sym]  # full exit, exact qty
+                else:
+                    if -delta < MIN_ORDER_FRAC * equity:
+                        continue
+                    sell_units = int((-delta / px)
+                                     * self.qty_scales.get(sym, 1))
+                    sell_units = min(sell_units, qty_units[sym])
+                est_value = (sell_units / self.qty_scales.get(sym, 1)) * px
+                # 5% margin over the minimum: the fill is at the next
+                # bar open, so an order estimated at exactly the
+                # minimum could fill below it and be rejected.
+                if sell_units <= 0 or est_value < min_notional * 1.05:
+                    continue
+                record["side"] = "sell"
+                sells.append((sym, sell_units, record))
+            elif delta > 0:
+                if delta < MIN_ORDER_FRAC * equity:
+                    continue
+                record["side"] = "buy"
+                buys.append([sym, delta, record])
+        # Buys are funded by cash on hand only; sell proceeds in this
+        # same reply do not count. Scale buys pro rata if cash is short.
+        buy_budget = max(0.0, cash) / (1.0 + self.fee_rate)
+        buy_total = sum(item[1] for item in buys)
+        if buy_total > buy_budget and buy_total > 0:
+            scale = buy_budget / buy_total
+            for item in buys:
+                item[1] *= scale
+        orders = []
+        records = []
+        for sym, sell_units, record in sells:
+            orders.append({
+                "side": "sell", "symbol": sym, "qty": str(sell_units),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            records.append(record)
+        for sym, notional, record in buys:
+            units = int(notional * self.quote_scale)
+            if units < self.min_notional_units:
+                self._rollback(record)
                 continue
-            if delta > 0:
-                notional = min(delta, max(0.0, self.cash) / (1.0 + ASSUMED_FEE))
-                side = "buy"
-            else:
-                notional = min(-delta, max(0.0, current_value))
-                side = "sell"
-            notional = round(notional, 2)
-            if notional < 20.0:
-                continue
-            qty = round(notional / px, 8)
-            orders.append({"symbol": sym, "side": side,
-                           "notional": notional, "qty": qty})
-            # Local tracking only; the next batch report overrides it.
-            if side == "buy":
-                self.shares[sym] = self.shares.get(sym, 0.0) + notional / px
-                self.cash -= notional * (1.0 + ASSUMED_FEE)
-            else:
-                self.shares[sym] = self.shares.get(sym, 0.0) - notional / px
-                self.cash += notional * (1.0 - ASSUMED_FEE)
-            self.strategy.orders_this_cycle += 1
-        return {"type": "orders", "orders": orders}
+            orders.append({
+                "side": "buy", "symbol": sym,
+                "notional_quote_units": str(units),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS})
+            records.append(record)
+        # Respect the per-bar order cap; dropped orders roll back their
+        # strategy bookkeeping so the next batch can decide again.
+        if len(orders) > self.max_orders_per_bar:
+            for record in records[self.max_orders_per_bar:]:
+                self._rollback(record)
+            orders = orders[:self.max_orders_per_bar]
+            records = records[:self.max_orders_per_bar]
+        for index, (order, record) in enumerate(zip(orders, records)):
+            clean = "".join(ch for ch in order["symbol"] if ch.isalnum())
+            client_id = "o{}-{}-{}-{}".format(
+                ordinal, index, clean, order["side"])[:64]
+            order["client_id"] = client_id
+            self.pending[client_id] = record
+        self.strategy.orders_this_cycle += len(orders)
+        return {"type": "reply", "seq": reply_seq, "orders": orders}
 
 
 def main():
@@ -495,28 +822,22 @@ def main():
         try:
             msg = json.loads(line)
         except ValueError:
-            continue
+            continue  # a malformed line carries no seq to answer to
         if not isinstance(msg, dict):
             continue
-        kind = msg.get("type") or msg.get("kind") or ""
-        reply = None
+        kind = msg.get("type")
         if kind == "hello":
-            reply = adapter.handle_hello(msg)
-        elif kind in ("batch", "bars"):
-            reply = adapter.handle_batch(msg, _parse_bars(msg.get("bars")))
-        elif kind == "bar":
-            closes = _parse_bars([msg.get("bar", msg)])
-            reply = adapter.handle_batch(msg, closes)
-        elif "bars" in msg:
-            reply = adapter.handle_batch(msg, _parse_bars(msg.get("bars")))
-        elif kind in ("done", "end", "finish"):
-            break
-        else:
-            reply = {"type": "orders", "orders": []}
-        if reply is not None:
+            adapter.handle_hello(msg)
+        elif kind == "batch":
+            # Every batch gets exactly one reply line, even an empty
+            # or partly invalid one; unknown fields are ignored.
+            reply = adapter.handle_batch(msg)
             out.write(json.dumps(reply, sort_keys=True,
                                  separators=(",", ":")) + "\n")
             out.flush()
+        elif kind == "done":
+            break
+        # Unknown message types need no reply.
     return 0
 
 
